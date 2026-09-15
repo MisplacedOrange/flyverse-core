@@ -1,4 +1,6 @@
-# flyverse
+# fly
+
+This checkout is the `fly` project. The Python package it exposes is named `flyverse`.
 
 Simulations, games and other strange places to put a fly connectome. The default model is **MaleCNS
 v1.0** (HHMI Janelia FlyEM + Google Research, Sept 2026: 167,106 neurons, 25.6 M connections, 124 M
@@ -25,7 +27,8 @@ pip install -e .
 python -m pytest -m "not gpu and not data and not cluster" -q   # needs no data, no cache, no GPU
 
 python scripts/fetch_data.py --list         # what the manifest knows, and what is already present
-python scripts/fetch_data.py --malecns      # ~3.7 GB from Janelia's public bucket, hash-verified
+python scripts/fetch_data.py --malecns      # ~1.1 GB: the three runtime files, hash-verified
+python scripts/fetch_data.py --malecns-full # optional ~2.7 GB T-bar table for audit_nt.py
 python -m flyverse.connectome               # compile the graph cache once (15 s), print N and nnz
 
 python scripts/room_demo.py                 # live window: fly on the table
@@ -41,6 +44,7 @@ teleports it to the apple, `?` lists the rest.
 
 Install details (CUDA wheels, extras, the female releases, the cluster runner): **`docs/INSTALL.md`**.
 Controls, flags, speed numbers, the batched simulator and the file-by-file map: **`docs/OVERVIEW.md`**.
+For the RL API and a practical path toward a rhythm-game adapter, see **`docs/RL_QUICKSTART.md`**.
 
 ## What is simulated
 

@@ -30,6 +30,7 @@
     "url": "https://storage.googleapis.com/flyem-male-cns/v1.0/connectome-data/flat-connectome/tbar-neurotransmitters-male-cns-v1.0.feather",
     "sha256": "bade84c9eab431dd537ff644aaf3d203d639a819c739ecedb338e7d109064f4d",
     "size_mb": 2651.7,
+    "optional": true,
     "used_by": "scripts/audit_nt.py only"
    }
   ]
