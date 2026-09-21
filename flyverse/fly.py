@@ -41,12 +41,31 @@ class FlyBrain:
     def __init__(self, c=None, *, modules=None, batch=1, device=None, seed=0,
                  lif_params=None, optic_params=None, eye_geometry=None, cuda_graphs=False, cuda_kernels=None,
                  cuda_sparse="torch", cuda_compact=True, nt_source: NTSource | None = None,
-                 dataset=None, optic="auto"):
+                 dataset=None, optic="auto", preset="raw", instruments=None):
+        """`preset` (docs/PRESETS_SPEC.md): 'raw' -- the default -- is the connectome, the LIF, the receptor table, the
+        senses and the motor readout exactly as shipped, byte-identical to a call without the keyword
+        (tests/test_bit_identity.py); 'instrumented' is 'raw' plus the named `instruments` (flyverse.instruments
+        objects: a labelled stand-in, a held edge, a relabel), each installed through the surface that already exists
+        for its kind and each recorded by describe() in provenance()['instruments'] beside 'preset'. Nothing about the
+        default changes: preset='raw' with instruments raises, and the constructor never builds an instrument on its own."""
         if optic not in (None, "auto"):
             raise ValueError("optic must be 'auto' or None")
+        from .instruments import PRESETS
+        if preset not in PRESETS:
+            raise ValueError(f"preset must be one of {PRESETS}, got {preset!r}")
+        instruments = [instruments] if isinstance(instruments, str) else list(instruments or [])
+        if preset == "raw" and instruments:
+            raise ValueError("preset 'raw' attaches no instrument (docs/PRESETS_SPEC.md 1); use preset='instrumented'")
+        self.preset = preset
+        self.instruments = {}
         if c is not None and dataset is not None and c.dataset != dataset:
             raise ValueError("dataset disagrees with the supplied connectome")
         self.c = regions.subset(c if c is not None else connectome.load(dataset=dataset, verbose=False), modules)
+        if any(isinstance(inst, str) for inst in instruments):
+            from .instruments import make_instrument
+            instruments = [make_instrument(self.c, inst) if isinstance(inst, str) else inst for inst in instruments]
+        from .instruments import validate_composition
+        validate_composition(instruments)
         if self.c.n == 0:
             raise ValueError("FlyBrain needs at least one neuron")
         lp = lif_params or brain.LIFParams()
@@ -106,6 +125,42 @@ class FlyBrain:
         # the shipped path must not clone on every call nor grow a record trimmed only by a vision frame (B1 of
         # docs/audits/extensibility_review.md).
         self._vision_has_advanced = False
+        # preset 'instrumented': install each instrument through the surface its kind already has (a stand-in grows
+        # the proprioception sense's channel; a hold / relabel record verifies the gain list / the cache carries it)
+        self._installing_instruments = True
+        for inst in instruments:
+            install = getattr(inst, "install", None)
+            if callable(install):
+                install(self)
+            self.instruments[inst.name] = inst
+        self._installing_instruments = False
+        self._bind_instruments()
+
+    def _bind_instruments(self):
+        for inst in self.instruments.values():
+            bind=getattr(inst,'bind_instruments',None)
+            if callable(bind):bind(self.instruments)
+
+    def instrument_records(self):
+        """[describe() of each instrument], JSON-ready -- provenance()['instruments']; [] under preset 'raw'."""
+        self._register_sense_instrument()
+        from .instruments import records
+        return records(self.instruments.values())
+
+    def _register_sense_instrument(self):
+        """A named sense token must carry the same provenance and preset guard as a constructor instrument."""
+        inst = getattr(getattr(self, "proprioception_sense", None), "turn_afferent", None)
+        if inst is None:
+            return
+        if self.preset != "instrumented":
+            raise ValueError("turn_afferent requires preset='instrumented'")
+        old = self.instruments.get(inst.name)
+        if old is not None and old is not inst:
+            raise ValueError("turn_afferent differs from the recorded instrument; reinstall the named instrument")
+        if old is None:
+            from .instruments import _check_instrument
+            _check_instrument(inst)
+            self.instruments[inst.name] = inst
 
     def _extension_runtime(self):
         if self._extensions is None:
@@ -148,19 +203,43 @@ class FlyBrain:
         self._release_extensions()
 
     def attach(self, module):
+        validate = getattr(module, "validate_parent", None)
+        if callable(validate):
+            validate(self)
+        is_instrument = getattr(module, "required_preset", None) is not None
+        if is_instrument:
+            from .instruments import _check_instrument
+            _check_instrument(module)
+            # No instrument attaches under 'raw', whatever preset the object declares: 'raw' is the plain brain and its
+            # provenance must record instruments = [] (docs/PRESETS_SPEC.md 1, instrument_records()'s own docstring).
+            if self.preset != "instrumented" or self.preset != module.required_preset or module.name in self.instruments:
+                raise ValueError("module instrument requires preset 'instrumented', its named preset and a unique instrument name")
+            if not self._installing_instruments:
+                from .instruments import validate_composition
+                validate_composition([*self.instruments.values(), module])
         try:
             self._extension_runtime().attach(module)
         except Exception:
             self._release_extensions()
             raise
         self._graphs.clear()
+        if is_instrument:
+            self.instruments[module.name] = module
+            if not self._installing_instruments:
+                self._bind_instruments()
         return module
 
     def detach(self, name):
         if self._extensions is None:
             raise KeyError(name)
         module = self._extensions.modules[name]
+        if name in self.instruments:
+            from .instruments import validate_composition
+            validate_composition([v for k,v in self.instruments.items() if k!=name])
         self._extensions.remove(name)
+        if self.instruments.get(name) is module:
+            del self.instruments[name]
+            self._bind_instruments()
         self._release_extensions()
         return module
 
@@ -182,11 +261,16 @@ class FlyBrain:
 
     @property
     def available_senses(self):
-        # 'proprioception' appears only when a caller attaches a senses.Proprioception instance as
-        # `proprioception_sense` (opt-in; BatchSim(..., proprioception=...)); nothing builds one by default.
-        return tuple(name for name, value in (("vision", self.optic), ("smell", self.olfaction),
-                     ("wind", self.wind_sense), ("taste", self.taste_sense),
-                     ("proprioception", getattr(self, "proprioception_sense", None))) if value is not None)
+        # The explicit compass instrument can receive angular motion without enabling other afferents.
+        # Neither a proprioceptive sense nor an instrument is built by default.
+        motion = any(callable(getattr(inst, "observe_turn", None)) for inst in self.instruments.values())
+        internal = any(callable(getattr(inst, "observe_internal", None)) for inst in self.instruments.values())
+        wind = any(callable(getattr(inst, "observe_wind", None)) for inst in self.instruments.values())
+        smell = any(callable(getattr(inst, "observe_smell", None)) for inst in self.instruments.values())
+        return tuple(name for name, value in (("vision", self.optic), ("smell", self.olfaction or (True if smell else None)),
+                     ("wind", self.wind_sense or (True if wind else None)), ("taste", self.taste_sense),
+                     ("interoception", True if internal else None),
+                     ("proprioception", getattr(self, "proprioception_sense", None) or (True if motion else None))) if value is not None)
 
     def neurotransmitters(self, batch_index=0) -> NTSnapshot | None:
         """Optional live NT levels, sampled on demand through a read-only adapter.
@@ -240,14 +324,35 @@ class FlyBrain:
             self.brain._poisson_on = any(self._inputs_on.values())
 
     def smell(self, cL, cR):
-        self._require("smell", self.olfaction)
-        self._input("smell", self.olfaction.orn_idx, self.olfaction.rates(cL, cR, self.B))
+        receivers = [inst for inst in self.instruments.values() if callable(getattr(inst, "observe_smell", None))]
+        self._require("smell", self.olfaction or (True if receivers else None))
+        rates = self.olfaction.rates(cL, cR, self.B) if self.olfaction is not None else None
+        for inst in receivers:
+            inst.observe_smell(cL, cR)
+        if rates is not None:
+            self._input("smell", self.olfaction.orn_idx, rates)
 
     def wind(self, dL, dR):
-        self._require("wind", self.wind_sense)
-        rE, rC = self.wind_sense.rates(dL, dR, self.B)
-        self._input("wind_E", self.wind_sense.joE, rE)
-        self._input("wind_C", self.wind_sense.joC, rC)
+        receivers=[i for i in self.instruments.values() if callable(getattr(i,'observe_wind',None))]
+        self._require("wind", self.wind_sense or (True if receivers else None))
+        if self.wind_sense is not None:
+            rE, rC = self.wind_sense.rates(dL, dR, self.B)
+            self._input("wind_E", self.wind_sense.joE, rE)
+            self._input("wind_C", self.wind_sense.joC, rC)
+        for inst in receivers:inst.observe_wind(dL,dR)
+
+    def interoception(self, energy, *, sated=False, airborne=False, feeding=False):
+        """Explicit internal-state input for named instruments; normalized energy and body-state flags."""
+        from .senses import batch_values
+        receivers=[i for i in self.instruments.values() if callable(getattr(i,'observe_internal',None))]
+        self._require('interoception',receivers or None)
+        values={k:batch_values(v,self.B,k) for k,v in
+                dict(energy=energy,sated=sated,airborne=airborne,feeding=feeding).items()}
+        if any(np.any((v<0)|(v>1)) for v in values.values()):
+            raise ValueError('interoception energy and flags must be in [0,1]')
+        if any(np.any((values[k]!=0)&(values[k]!=1)) for k in ('sated','airborne','feeding')):
+            raise ValueError('interoception flags must be boolean')
+        for inst in receivers:inst.observe_internal(**values)
 
     def taste(self, sugar):
         self._require("taste", self.taste_sense)
@@ -256,11 +361,16 @@ class FlyBrain:
     def proprioception(self, leg_L, leg_R, haltere, airborne, yaw_rate=0.0):
         """Opt-in (senses.Proprioception attached as `proprioception_sense`): the leg MN rates per side, the haltere
         MN rate and the airborne flag of the body -> afferent Hz per channel, injected like wind. `yaw_rate` is read
-        only by the labelled stop-gap Coriolis term and is ignored otherwise."""
+        by the labelled Coriolis term, signed afferent, or an explicit angular-motion instrument."""
         sense = getattr(self, "proprioception_sense", None)
-        self._require("proprioception", sense)
-        for name, idx, hz in sense.rates(leg_L, leg_R, haltere, airborne, yaw_rate, self.B):
-            self._input(f"proprioception_{name}", idx, hz)
+        receivers = [inst for inst in self.instruments.values() if callable(getattr(inst, "observe_turn", None))]
+        self._require("proprioception", sense if sense is not None else (receivers or None))
+        for inst in receivers:
+            inst.observe_turn(yaw_rate)
+        self._register_sense_instrument()
+        if sense is not None:
+            for name, idx, hz in sense.rates(leg_L, leg_R, haltere, airborne, yaw_rate, self.B):
+                self._input(f"proprioception_{name}", idx, hz)
 
     def stimulate(self, selection, hz, ms):
         """Force a pulse, combined with sensory drive by maximum; expire on a LIF boundary."""
@@ -318,6 +428,11 @@ class FlyBrain:
         while remaining:
             count = min(remaining, frame_steps)
             dt_ms = count * self.brain.p.dt
+            if self.cuda_graphs and runtime.can_capture_frame() and not self._pulses:
+                self._graph_frame(count, modules=True)
+                self._activity_ms += dt_ms
+                remaining -= count
+                continue
             runtime.run_modules(dt_ms)
             before = self.brain.spike_counts.clone()
             # _step_plain handles pulses and capture; preserve the caller's fractional remainder.
@@ -382,25 +497,32 @@ class FlyBrain:
         elif self._extensions is not None:
             self.brain.drive.copy_(self._extensions.drive)
 
-    def _frame(self, steps):
+    def _frame(self, steps, modules=False):
+        if modules:
+            self._extensions.run_modules(steps * self.brain.p.dt)
+            before = self.brain.spike_counts.clone()
         self._vision_frame(steps * self.brain.p.dt)
         self.brain.step(steps)
+        if modules:
+            self._extensions.previous_spikes = self.brain.spike_counts - before
 
-    def _graph_frame(self, steps):
+    def _graph_frame(self, steps, modules=False):
         b, o = self.brain, self.optic
+        if modules:
+            b._poisson_on = True  # can_capture_frame proves the next full output keeps RNG active
         if getattr(self, "_graph_weights_version", None) != b._weights_version:
             self._graphs.clear()
             self._graph_weights_version = b._weights_version
         optic_pending = o._pending_ms if o is not None else 0.0
         key = (steps, b.buf_pos, b.step_count % b.K, b._poisson_on, b.record_activity, b.cuda_compact,
-               self._radiance is not None, round(optic_pending, 9))
+               self._radiance is not None, round(optic_pending, 9), modules)
         if steps % b.K:
-            self._frame(steps)          # a frame that is not a whole number of clock periods is not capturable
+            self._frame(steps, modules)  # a frame that is not a whole number of clock periods is not capturable
             return
         if key not in self._graphs:
             # Bound memory when a caller supplies arbitrarily many frame lengths.
             if len(self._graphs) >= 8:
-                self._frame(steps)
+                self._frame(steps, modules)
                 return
             names = self.BRAIN_TENSORS
             saved = {name: getattr(b, name).clone() for name in names}
@@ -409,6 +531,9 @@ class FlyBrain:
             rng = b.gen.get_state()
             scalars = b.t, b.step_count, b.buf_pos
             diagnostics = o.diagnostics if o is not None else False
+            module_states = {name: m.state_dict() for name, m in self._extensions.modules.items()} if modules else {}
+            extension_states = ({name: getattr(self._extensions, name).clone()
+                                 for name in ('previous_spikes', 'drive', 'sensory_drive')} if modules else {})
 
             def restore():
                 for name, value in saved.items():
@@ -421,6 +546,11 @@ class FlyBrain:
                 if o is not None:
                     o._pending_ms = optic_pending
                 b.gen.set_state(rng)
+                if modules:
+                    for name, state in module_states.items():
+                        self._extensions.modules[name].load_state_dict(state)
+                    for name, value in extension_states.items():
+                        getattr(self._extensions, name).copy_(value)
 
             stream = torch.cuda.Stream(device=self.device)
             stream.wait_stream(torch.cuda.current_stream(self.device))
@@ -430,14 +560,26 @@ class FlyBrain:
                 if o is not None:
                     o.diagnostics = False
                 with torch.cuda.stream(stream):
-                    self._frame(steps)  # warm allocator and sparse kernels on a side stream
+                    self._frame(steps, modules)  # warm allocator and sparse kernels on a side stream
                 torch.cuda.current_stream(self.device).wait_stream(stream)
                 restore()
+                # The input ownership clone reads the warmup field, which lives outside the graph's
+                # private pool. Keep that storage alive for every replay, even after eager frames
+                # replace the runtime dictionary. Graphs do not retain arbitrary input tensors.
+                captured_inputs = dict(self._extensions.poisson) if modules else None
                 with torch.cuda.graph(graph, stream=stream):
-                    self._frame(steps)
+                    self._frame(steps, modules)
                 torch.cuda.current_stream(self.device).wait_stream(stream)
                 restore()
-                self._graphs[key] = graph
+                if modules:
+                    # Each graph owns its output buffers. An eager pulse frame or a different frame
+                    # length may replace the runtime dictionaries; rebind the right buffers on replay.
+                    bound = {name: (dict(getattr(self._extensions, name)) if name in ('poisson', 'applied_inputs')
+                                    else getattr(self._extensions, name))
+                             for name in ('poisson', 'applied_inputs', 'previous_spikes')}
+                    self._graphs[key] = (graph, bound, captured_inputs)
+                else:
+                    self._graphs[key] = graph
             except Exception:
                 torch.cuda.current_stream(self.device).wait_stream(stream)
                 restore()
@@ -445,7 +587,19 @@ class FlyBrain:
             finally:
                 if o is not None:
                     o.diagnostics = diagnostics
-        self._graphs[key].replay()
+        cached = self._graphs[key]
+        if modules:
+            graph, bound, captured_inputs = cached
+            # Warmup inputs were allocated on the side stream. A caller can reset/detach
+            # immediately after queuing a replay; defer allocator reuse until that replay ends.
+            replay_stream = torch.cuda.current_stream(self.device)
+            for value in captured_inputs.values():
+                value.record_stream(replay_stream)
+            for name, value in bound.items():
+                setattr(self._extensions, name, dict(value) if isinstance(value, dict) else value)
+            graph.replay()
+        else:
+            cached.replay()
         b.t += steps * b.p.dt
         b.step_count += steps
         b.buf_pos = (b.buf_pos + steps) % b.n_delay
@@ -567,6 +721,7 @@ class FlyBrain:
     def state_dict(self):
         b, o = self.brain, self.optic
         return {"version": 1, "body_ids": self.c.neurons.bodyId.to_numpy().copy(),
+                "preset": self.preset, "instruments": self.instrument_records(),
                 "lif_params": asdict(b.p), "optic_params": asdict(o.p) if o is not None else None,
                 "brain": {k: getattr(b, k).detach().cpu().clone() for k in self.BRAIN_TENSORS},
                 "clock_multipliers": b._kvec.copy() if b._kvec is not None else None,
@@ -585,6 +740,8 @@ class FlyBrain:
                 "extensions": self._extensions.state_dict() if self._extensions else None}
 
     def load_state_dict(self, state):
+        if state.get("preset", "raw") != self.preset or state.get("instruments", []) != self.instrument_records():
+            raise ValueError("state preset/instruments do not match")
         if state["version"] != 1 or not np.array_equal(state["body_ids"], self.c.neurons.bodyId.to_numpy()):
             raise ValueError("state version/connectome does not match")
         if state.get("connectome_extension") != self.c._extension:

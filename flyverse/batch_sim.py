@@ -91,9 +91,13 @@ class BatchSim:
                  event_driven=None, cuda_sparse="torch", cuda_compact=True, weight_dtype="float32",
                  sensory_cuda_graphs=None, dt_by_module=None, prune_frozen=True, modules=None,
                  wind_speed=.3, wind_dir=180., fruit_set="all", fence=False,
-                 program="none", escape_gating=False, proprioception=None):
+                 program="none", escape_gating=False, proprioception=None, preset="raw", instruments=None):
         if not isinstance(batch,(int,np.integer)) or batch<1:
             raise ValueError("batch must be a positive integer")
+        if proprioception not in (None,False,"","off","none"):
+            channels, _ = senses.Proprioception.parse_flags(proprioception)
+            if "turn_afferent" in channels and preset != "instrumented":
+                raise ValueError("turn_afferent requires preset='instrumented'")
         self.B = int(batch)
         self.seeds = tuple(int(s) for s in (range(seed,seed+self.B) if seeds is None else seeds))
         if len(self.seeds) != self.B: raise ValueError("provide one environment seed per batch row")
@@ -108,7 +112,7 @@ class BatchSim:
                            cuda_kernels=cuda_kernels,cuda_sparse=cuda_sparse,cuda_compact=cuda_compact,
                            lif_params=brain.LIFParams(dt=brain_dt,weight_dtype=weight_dtype,event_driven=event_driven,
                                                       dt_by_module=dt_by_module,prune_frozen=prune_frozen),
-                           optic_params=optic.OpticParams(dt_ms=optic_dt))
+                           optic_params=optic.OpticParams(dt_ms=optic_dt),preset=preset,instruments=instruments)
         self.c,self.r,self.optic,self.brain = self.fb.c,self.fb.retina,self.fb.optic,self.fb.brain
         # Opt-in proprioception (senses.Proprioception; default None = the shipped path, no sense attached). The
         # transducer reads the previous frame's motor readout and the body state in step().
@@ -116,6 +120,10 @@ class BatchSim:
         self.motor = None
         if self.proprioception is not None:
             self.fb.proprioception_sense = senses.Proprioception(self.c,self.proprioception)
+            # preset 'instrumented' (docs/PRESETS_SPEC.md): a stand-in that rides on the sense re-installs onto this one
+            for inst in self.fb.instruments.values():
+                if callable(getattr(inst,"install",None)): inst.install(self.fb)
+            self.fb._register_sense_instrument()
         if self.optic is not None: self.optic.diagnostics = False
         self.sensory_cuda_graphs = cuda_graphs if sensory_cuda_graphs is None else sensory_cuda_graphs
         pairs = [world.make_room(s,fruit_set) for s in self.seeds]
@@ -209,8 +217,16 @@ class BatchSim:
         if "proprioception" in available:
             # the sided extras (leg-cycle state, side-split haltere MN rates) ride on the sense, since FlyBrain.proprioception's
             # signature is the round-2 one; take_body returns the five base arguments and holds the rest for rates()
-            sense = self.fb.proprioception_sense
-            self.fb.proprioception(**sense.take_body(self.body.proprio_state(self.motor,haltere_sides=sense.haltere_sides(self.brain))))
+            sense = getattr(self.fb, 'proprioception_sense', None)
+            if sense is not None:
+                self.fb.proprioception(**sense.take_body(self.body.proprio_state(self.motor,haltere_sides=sense.haltere_sides(self.brain))))
+            else:  # an instrument-only angular-motion input, no other proprioceptive channels
+                self.fb.proprioception(0., 0., 0., False, yaw_rate=np.array([f.yaw_rate for f in self.flies]))
+        if "interoception" in available:
+            self.fb.interoception(np.array([m.energy for m in self.metabolisms]),
+                                  sated=np.array([m.sated for m in self.metabolisms]),
+                                  airborne=np.array([f.airborne for f in self.flies]),
+                                  feeding=(self.tasting>0)&~np.array([m.sated for m in self.metabolisms]))
         self.fb.step(self.FRAME_MS)
         self.motor = self.fb.motor()
         self.commands,self.wcommands = self.body.readout(self.motor,dt)

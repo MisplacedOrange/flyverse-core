@@ -332,8 +332,10 @@ class ExtensionRuntime:
     def __init__(self, fb):
         self.fb = fb
         self.hooks, self.modules, self.bindings = {}, {}, {}
+        self.device_bindings = {}  # fixed selections uploaded once, never in a captured frame
         self.origin = None
         self.drives, self.poisson = {}, {}
+        self._positive_poisson = set()  # ephemeral activity proofs; rebuilt by full module writes
         # brain.drive splits into the part the caller injected (base_drive: held, and additive from here on) and the
         # part the sensory frame owns (sensory_drive: overwritten by every optic frame). Before the first optic frame
         # the whole drive is the caller's; after one, the optic frame has overwritten the whole tensor
@@ -363,12 +365,14 @@ class ExtensionRuntime:
             if channel == "drive_mv":
                 self.base_drive = self.base_drive.clone(); self.base_drive[:, idx] = v
                 b.drive[:, idx] = v
+                self.fb._graphs.clear()  # a captured module frame binds the previous base tensor
             else:
                 self.external_poisson[:, idx] = v * (b.p.dt / 1000)
                 self.refresh_poisson()
             return
         fields = self.drives if channel == "drive_mv" else self.poisson
-        field = fields.get(self.origin, torch.zeros_like(b.drive)).clone()
+        previous = fields.get(self.origin)
+        field = torch.zeros_like(b.drive) if previous is None else previous.clone()
         field[:, idx] = v if channel == "drive_mv" else v.clamp_min(0)
         fields[self.origin] = field
 
@@ -426,7 +430,9 @@ class ExtensionRuntime:
         module.reset(self.fb.B, self.fb.device)
         if isinstance(module, ReadoutModule):
             module.time_ms = self.fb.t
+        device_bindings = tuple({k:self.fb.brain._idx(idx) for k,idx in group.items()} for group in (reads,writes))
         self.modules[name], self.bindings[name] = module, (reads, writes)
+        self.device_bindings[name] = device_bindings
 
     def records(self):
         ids = self.fb.c.neurons.bodyId.to_numpy()
@@ -437,6 +443,17 @@ class ExtensionRuntime:
                  "n_reads": {k: int(len(v)) for k, v in self.bindings[name][0].items()},
                  "n_writes": {k: int(len(v)) for k, v in self.bindings[name][1].items()}}
                 for name, m in self.modules.items()]
+
+    def can_capture_frame(self):
+        # Explicit built-ins may gather neural inputs in the graph. At least one generator must
+        # prove that Poisson RNG remains active on every frame. Hooks/boundaries keep the eager path.
+        if self.hooks or not self.modules:
+            return False
+        return (any(getattr(m, 'poisson_always_on', False) for m in self.modules.values())
+                and all(getattr(m, 'cuda_graph_safe', False) and getattr(m, 'cuda_async_validation', False)
+                        # previous_spikes is replaced after a frame; capturing that input would bind stale storage.
+                        and m.channel_out == 'poisson_hz' and m.quantity_in in ('rate_hz','drive_mv')
+                        and getattr(m, 'boundary', None) is None for m in self.modules.values()))
 
     def run_modules(self, dt_ms):
         b = self.fb.brain
@@ -452,7 +469,7 @@ class ExtensionRuntime:
                 pos = {int(v): i for i, v in enumerate(o.rate_idx)}
                 inputs[name] = {k: o.rates()[:, [pos[int(i)] for i in idx]].clone() for k, idx in reads.items()}
             else:
-                inputs[name] = {k: source[:, b._idx(idx)].clone() for k, idx in reads.items()}
+                inputs[name] = {k: source[:, idx].clone() for k, idx in self.device_bindings[name][0].items()}
         for name, m in self.modules.items():
             try:
                 boundary = getattr(m, "boundary", None)
@@ -478,12 +495,21 @@ class ExtensionRuntime:
                     v = outputs[k]
                     if not isinstance(v, torch.Tensor) or v.device != b.drive.device or v.shape != (b.B, len(idx)):
                         raise ValueError(f"output {k!r} must be a tensor on {b.device} with shape {(b.B, len(idx))}")
-                    if not bool(torch.isfinite(v).all()):
+                    finite = torch.isfinite(v).all()
+                    if b.device.type == 'cuda' and getattr(m, 'cuda_async_validation', False):
+                        # Explicit built-in invariant check, not regular user-input validation. A failure
+                        # is asynchronous and aborts the CUDA context; arbitrary modules keep the old check.
+                        torch._assert_async(finite, f"module {name!r} output {k!r} must be finite")
+                    elif not bool(finite):
                         raise ValueError(f"output {k!r} must be finite")
                     values[k] = v
                 self.origin = "module:" + name
                 for k, idx in writes.items():
-                    self.input(m.channel_out, idx, values[k])
+                    self.input(m.channel_out, self.device_bindings[name][1][k], values[k])
+                if m.channel_out == 'poisson_hz' and getattr(m, 'poisson_always_on', False):
+                    self._positive_poisson.add(self.origin)
+                else:
+                    self._positive_poisson.discard(self.origin)
             except Exception as e:
                 raise RuntimeError(f"module {name!r} failed: {e}") from e
             finally:
@@ -514,7 +540,11 @@ class ExtensionRuntime:
             p = torch.maximum(p, value * (b.p.dt / 1000))
         with torch.no_grad():
             b.poisson_p.copy_(p)
-        b._poisson_on = bool((p > 0).any())
+        # An opt-in module may prove a strictly positive probability for its held output, including dt.
+        # Only use the proof while that module's field exists: before first output, reset, and detach
+        # must still inspect the actual combined tensor. This preserves RNG activation at zero input.
+        always_on = bool(self._positive_poisson.intersection(self.poisson))
+        b._poisson_on = True if always_on else bool((p > 0).any())
 
     def remove(self, name, *, hook=False):
         collection = self.hooks if hook else self.modules
@@ -523,11 +553,14 @@ class ExtensionRuntime:
         del collection[name]
         if not hook:
             del self.bindings[name]
+            del self.device_bindings[name]
         key = ("hook:" if hook else "module:") + name
+        self._positive_poisson.discard(key)
         self.drives.pop(key, None); self.poisson.pop(key, None)
         self.refresh_poisson()
 
     def reset(self, rows=None):
+        self._positive_poisson.clear()  # partial resets can also clear every row of a held field
         if rows is None:
             for m in self.modules.values():
                 m.reset(self.fb.B, self.fb.device)
@@ -564,6 +597,7 @@ class ExtensionRuntime:
             raise ValueError("checkpoint modules differ; attach matching modules before loading")
 
     def load_state_dict(self, d):
+        self._positive_poisson.clear()  # restored fields are checked normally until the next module output
         for k, m in self.modules.items():
             m.load_state_dict(snapshot(d["states"][k], self.fb.device))
         for k, v in d["inputs"].items():

@@ -17,6 +17,7 @@ docs/CLUSTER.md
 
 # downloaded third-party expression / typing tables (not ours to redistribute)
 data/external/
-# MaleCNS is public input data, not repository source. Fetch it with scripts/fetch_data.py.
-data/male-cns-connectome-v1.0/
 docs/HANDOFF_*.md
+
+# agent worktrees and state (ruff honours .gitignore; the CI lint step is `ruff check .`)
+.claude/
