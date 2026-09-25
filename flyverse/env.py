@@ -55,6 +55,7 @@ class EnvParams:
     modules_attached: object = None  # iterable of Modules, or factory(env) -> iterable (called once after construction)
     action_adapter: object = None    # optional fn(env, policy_action) -> normalized (B, 2), e.g. decoder parameters -> output
     motor_decoder: str | None = None # attached MotorDecoder used by step(None)
+    dataset: str = "malecns"
 
 
 class FlyRoomEnv:
@@ -62,7 +63,7 @@ class FlyRoomEnv:
         self.B = int(batch)
         self.p = params or EnvParams()
         self.rng = np.random.default_rng(self.p.seed)
-        self.fb = FlyBrain(seed=self.p.seed, batch=self.B, device=device,
+        self.fb = FlyBrain(seed=self.p.seed, batch=self.B, device=device, dataset=self.p.dataset,
                            modules=self.p.modules, cuda_graphs=self.p.cuda_graphs,
                            cuda_kernels=self.p.cuda_kernels, cuda_sparse=self.p.cuda_sparse, cuda_compact=self.p.cuda_compact,
                            lif_params=LIFParams(dt=self.p.brain_dt_ms, weight_dtype=self.p.weight_dtype,

@@ -4,9 +4,12 @@ __pycache__/
 out/
 *.gif
 *.mp4
-# the committed demo media (docs/media/README.md); every other .gif / .mp4 stays ignored
-!docs/media/*.gif
-!docs/media/*.mp4
+# Generated documentation artifacts
+docs/**/*.png
+docs/*.png
+docs/batch_profile.json
+docs/audits/cx_wedge_*.json
+docs/audits/cx_wedge*.npz
 .venv/
 build/
 *.egg-info/
@@ -21,3 +24,8 @@ docs/HANDOFF_*.md
 
 # agent worktrees and state (ruff honours .gitignore; the CI lint step is `ruff check .`)
 .claude/
+
+# Local connectome downloads
+data/male-cns-connectome-v1.0/
+data/fafb/
+data/banc/
